@@ -21,8 +21,11 @@ silently skip the check, and we never claim certainty we don't have.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -51,7 +54,8 @@ PID_SOURCES: dict[str, tuple[str, ...]] = {
 }
 
 #: process-name fragments per preset id -- the WEAK fallback, used only where
-#: no pid file exists. Matched against the full command line.
+#: no pid file exists. Matched against executable identity or a supported
+#: interpreter entry point.
 PROCESS_HINTS: dict[str, tuple[str, ...]] = {
     "codex": ("codex",),
     "hermes": ("hermes",),
@@ -117,7 +121,8 @@ def _pids_from(templates: tuple[str, ...]) -> list[tuple[int, str]]:
     """(pid, source) pairs from a harness's pid files -- live ones only.
 
     The pid may be the filename stem (Claude Code's ``sessions/<pid>.json``)
-    or a ``pid`` field in a JSON body (its ``ide/<port>.lock``). Stale files
+    or a ``pid`` field in a JSON body (its ``ide/<port>.lock``), or the
+    entire body of a plain-integer lock file. Stale files
     from a crashed run are common, so every pid is checked for liveness --
     a leftover file must not block a wipe forever.
     """
@@ -132,7 +137,9 @@ def _pids_from(templates: tuple[str, ...]) -> list[tuple[int, str]]:
                 pids.add(int(path.stem))
             try:
                 body = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(body, dict) and isinstance(body.get("pid"), int):
+                if type(body) is int:
+                    pids.add(body)
+                elif isinstance(body, dict) and type(body.get("pid")) is int:
                     pids.add(body["pid"])
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 pass  # a lock file need not be JSON
@@ -178,30 +185,92 @@ def _running_process_hits(fragments: tuple[str, ...]) -> list[str]:
     # instead would blind the guard to any harness launched from a directory
     # with that name -- exactly the machine where someone runs this tool.
     mine = {os.getpid(), os.getppid()}
-    for line in out.splitlines():
-        head, _, rest = line.strip().partition(" ")
-        pid: int | None = int(head) if head.isdigit() else None
-        command = rest if pid is not None else line
-        if pid in mine:
-            continue
-        # Match the EXECUTABLE, not the whole command line. Substring-matching
-        # the arguments makes any process that merely mentions a harness --
-        # an editor with hermes-agent/ open, a git clone of it, a grep --
-        # look like the harness itself, and a false positive here blocks a
-        # legitimate wipe or restore.
-        exe = _executable_name(command)
-        for frag in fragments:
-            if exe == frag.lower() or exe.startswith(frag.lower() + "."):
-                hits.append(frag)
-                break
+    if os.name == "nt":
+        for row in csv.reader(out.splitlines()):
+            if len(row) < 2 or not row[1].strip().isdigit() or int(row[1]) in mine:
+                continue
+            for frag in fragments:
+                if _name_matches(row[0], frag):
+                    hits.append(frag)
+                    break
+    else:
+        # ps's comm field is the OS process identity. Unlike the rendered
+        # command line, it keeps a macOS executable's spaces intact.
+        try:
+            names = subprocess.run(  # noqa: S603 -- absolute path, fixed argv
+                [cmd[0], "-eo", "pid=,comm="],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            names = ""
+        identities: dict[int, str] = {}
+        for line in names.splitlines():
+            identity_pid, sep, identity = line.strip().partition(" ")
+            if sep and identity_pid.isdigit():
+                identities[int(identity_pid)] = identity.strip()
+        for line in out.splitlines():
+            pid_text, sep, command = line.strip().partition(" ")
+            if not sep or not pid_text.isdigit():
+                continue
+            pid = int(pid_text)
+            if pid in mine:
+                continue
+            # Check the OS identity first: a later argument can contain an
+            # unmatched quote, which must not hide a live executable.
+            matched = next(
+                (frag for frag in fragments if _name_matches(identities.get(pid, ""), frag)),
+                None,
+            )
+            if matched is not None:
+                hits.append(matched)
+                continue
+            # ps renders raw argv, not shell syntax. A quote in a later
+            # argument must not invalidate the executable or entry point.
+            try:
+                argv = shlex.split(command)
+            except ValueError:
+                argv = command.split()
+            if not argv:
+                continue
+            for frag in fragments:
+                if _name_matches(argv[0], frag) or _interpreter_matches(argv, frag):
+                    hits.append(frag)
+                    break
     return sorted(set(hits))
 
 
-def _executable_name(command: str) -> str:
-    """Lowercased basename of the program in a command line, sans extension."""
-    first = command.strip().split(" ", 1)[0]
-    name = PurePath(first.strip('"')).name.lower()
-    return name
+def _name_matches(path: str, fragment: str) -> bool:
+    """Match an executable basename, including a platform executable suffix."""
+    name = PurePath(path.strip('"')).name.casefold()
+    hint = fragment.casefold()
+    return name == hint or name == hint + ".exe"
+
+
+def _interpreter_matches(argv: list[str], fragment: str) -> bool:
+    """Recognize only a Python module/script or Node script in argv's entry slot."""
+    if len(argv) < 2:
+        return False
+    program = PurePath(argv[0]).name.casefold()
+    args = argv[1:]
+    if program == "env" and args:
+        program, args = PurePath(args[0]).name.casefold(), args[1:]
+    python = re.fullmatch(r"(?:pythonw?|pypy)(?:\d+(?:\.\d+)?)?", program) is not None
+    node = program in {"node", "nodejs"}
+    if not (python or node) or not args:
+        return False
+    if python:
+        while args and args[0] in {"-u", "-B", "-E", "-I", "-s", "-S", "-O", "-OO", "-q"}:
+            args = args[1:]
+    if not args:
+        return False
+    hint = fragment.casefold()
+    if python and len(args) >= 2 and args[0] == "-m":
+        return args[1].casefold() == hint
+    suffixes = (".py", ".pyw") if python else (".js", ".mjs", ".cjs")
+    return PurePath(args[0]).name.casefold() in {hint + suffix for suffix in suffixes}
 
 
 def _open_wal_sidecars(roots: tuple[Path, ...], limit: int = 10) -> list[str]:

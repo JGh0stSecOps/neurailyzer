@@ -139,6 +139,18 @@ def test_pid_read_from_json_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert liveness.check("claude-code", ()).likely_running
 
 
+@pytest.mark.parametrize("alive", [True, False])
+def test_pid_read_from_plain_integer_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alive: bool
+) -> None:
+    lock = tmp_path / "leader.lock"
+    pid = os.getppid()
+    lock.write_text(f" {pid}\n")
+    monkeypatch.setattr(liveness, "PID_SOURCES", {"grok-build": (str(lock),)})
+    monkeypatch.setattr(liveness, "_pid_is_alive", lambda candidate: candidate == pid and alive)
+    assert liveness.check("grok-build", ()).likely_running is alive
+
+
 def test_unset_env_template_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GROK_HOME", raising=False)
     # an unexpanded $VAR must not be globbed as a literal path
@@ -280,3 +292,66 @@ def test_the_real_binary_is_still_matched(monkeypatch: pytest.MonkeyPatch) -> No
     )
     monkeypatch.setattr(liveness.shutil, "which", lambda _n: "/bin/ps")
     assert liveness._running_process_hits(("hermes", "codex")) == ["codex", "hermes"]
+
+
+def test_multiword_executable_uses_process_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(liveness.ENV_DISABLE_PROCESS_SCAN, raising=False)
+
+    def _ps(cmd: list[str], **_kwargs: Any) -> Any:
+        output = (
+            "  701 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n"
+            if any("comm=" in part for part in cmd)
+            else "  701 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile\n"
+        )
+        return type("R", (), {"stdout": output})()
+
+    monkeypatch.setattr(liveness.subprocess, "run", _ps)
+    monkeypatch.setattr(liveness.shutil, "which", lambda _n: "/bin/ps")
+    assert liveness._running_process_hits(("Google Chrome",)) == ["Google Chrome"]
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("/usr/bin/python3 -m hermes", ["hermes"]),
+        ("/usr/bin/env python3 -m hermes", ["hermes"]),
+        ("/usr/bin/python3 /opt/hermes.py --tui", ["hermes"]),
+        ("/usr/bin/node /opt/hermes.js --tui", ["hermes"]),
+        ("/usr/bin/python3 -m unrelated hermes", []),
+        ("/usr/bin/python3 unrelated.py hermes", []),
+        ("/usr/bin/node unrelated.js hermes", []),
+        ("/usr/bin/vim /opt/hermes.py", []),
+    ],
+)
+def test_interpreter_entry_point_is_narrow(
+    monkeypatch: pytest.MonkeyPatch, command: str, expected: list[str]
+) -> None:
+    monkeypatch.delenv(liveness.ENV_DISABLE_PROCESS_SCAN, raising=False)
+
+    def _ps(cmd: list[str], **_kwargs: Any) -> Any:
+        return type("R", (), {"stdout": f"  702 {command}\n"})()
+
+    monkeypatch.setattr(liveness.subprocess, "run", _ps)
+    monkeypatch.setattr(liveness.shutil, "which", lambda _n: "/bin/ps")
+    assert liveness._running_process_hits(("hermes",)) == expected
+
+
+@pytest.mark.parametrize(
+    "identity, command",
+    [
+        ("hermes", "/usr/local/bin/hermes --prompt it's"),
+        ("python3", "/usr/bin/python3 -m hermes 'unfinished"),
+    ],
+)
+def test_later_unmatched_quote_does_not_hide_harness(
+    monkeypatch: pytest.MonkeyPatch, identity: str, command: str
+) -> None:
+    monkeypatch.delenv(liveness.ENV_DISABLE_PROCESS_SCAN, raising=False)
+
+    def _ps(cmd: list[str], **_kwargs: Any) -> Any:
+        value = identity if any("comm=" in part for part in cmd) else command
+        return type("R", (), {"stdout": f"  704 {value}\n"})()
+
+    monkeypatch.setattr(liveness.subprocess, "run", _ps)
+    monkeypatch.setattr(liveness.shutil, "which", lambda _n: "/bin/ps")
+    assert liveness._running_process_hits(("hermes",)) == ["hermes"]
