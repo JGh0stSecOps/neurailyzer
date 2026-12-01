@@ -24,12 +24,15 @@ jobs:
     name: secret scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: run gitleaks (binary)
         run: |
           V=8.18.4
-          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${V}/gitleaks_${V}_linux_x64.tar.gz" -o gl.tgz
+          # SHA-256 from Gitleaks v8.18.4's official release checksum manifest.
+          SHA256=ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d
+          curl --fail --location --silent --show-error "https://github.com/gitleaks/gitleaks/releases/download/v${V}/gitleaks_${V}_linux_x64.tar.gz" -o gl.tgz
+          echo "$SHA256  gl.tgz" | sha256sum --check --
           tar -xzf gl.tgz gitleaks
           ./gitleaks detect --source . --redact --no-banner --config .gitleaks.toml
