@@ -185,9 +185,14 @@ def _running_process_hits(fragments: tuple[str, ...]) -> list[str]:
     # instead would blind the guard to any harness launched from a directory
     # with that name -- exactly the machine where someone runs this tool.
     mine = {os.getpid(), os.getppid()}
-    if os.name == "nt":
-        for row in csv.reader(out.splitlines()):
-            if len(row) < 2 or not row[1].strip().isdigit() or int(row[1]) in mine:
+    tasklist_rows = (
+        [row for row in csv.reader(out.splitlines()) if len(row) >= 2 and row[1].strip().isdigit()]
+        if os.name == "nt"
+        else []
+    )
+    if tasklist_rows:
+        for row in tasklist_rows:
+            if int(row[1]) in mine:
                 continue
             for frag in fragments:
                 if _name_matches(row[0], frag):
