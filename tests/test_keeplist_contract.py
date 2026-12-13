@@ -141,7 +141,9 @@ def test_target_under_a_symlinked_root_still_honors_keep_patterns(
     assert not (real_home / "projects" / "slug" / "sess.jsonl").exists()
 
 
-def test_pattern_protects_a_directory_created_after_load(tmp_path: Path) -> None:
+def test_pattern_shelters_new_match_and_its_parents_after_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     target = tmp_path / "projects"
     (target / "old").mkdir(parents=True)
     cfg = tmp_path / "c.toml"
@@ -156,9 +158,24 @@ def test_pattern_protects_a_directory_created_after_load(tmp_path: Path) -> None
     (later / "note.md").write_text("LATE")
     (target / "brand-new" / "sess.jsonl").write_text("history")
 
-    PathWiper("session", conf.roots_for("session"), conf.keep).commit()
+    wiper = PathWiper("session", conf.roots_for("session"), conf.keep)
+    attempted: list[Path] = []
+    real_rmdir = Path.rmdir
+
+    def record_rmdir(path: Path) -> None:
+        attempted.append(path)
+        real_rmdir(path)
+
+    monkeypatch.setattr(Path, "rmdir", record_rmdir)
+    plan = wiper.plan()
+    assert plan.item_count == 2  # sibling file and eligible empty directory only
+    wiper.commit()
     assert (later / "note.md").read_text() == "LATE"
     assert not (target / "brand-new" / "sess.jsonl").exists()
+    assert (target / "brand-new").is_dir()
+    assert not (target / "old").exists()
+    assert target / "brand-new" not in attempted
+    assert later not in attempted
 
 
 @pytest.mark.skipif(
