@@ -236,7 +236,7 @@ class KeepList:
         return any(_pattern_hits(path, pat) for pat in self.patterns)
 
     def shelters(self, path: Path) -> bool:
-        """True if *path* contains a keep entry (so it can't be removed)."""
+        """True if *path* contains a literal or currently matched glob entry."""
         here = set(_spellings(path))
         for kept in self.paths:
             for spelling in _spellings(kept):
@@ -245,6 +245,15 @@ class KeepList:
                 for parent in Path(spelling).parents:
                     if _norm(parent) in here:
                         return True
+        for pattern in self.patterns:
+            for match in globmod.iglob(pattern, recursive=True):
+                matched = Path(match)
+                if any(
+                    _within(Path(spelling), Path(parent))
+                    for spelling in _spellings(matched)
+                    for parent in here
+                ):
+                    return True
         return False
 
 
