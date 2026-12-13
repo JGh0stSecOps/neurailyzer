@@ -11,8 +11,9 @@ import scan_injection  # noqa: E402
 
 
 def test_self_exemption_allowlist_is_exact() -> None:
-    assert scan_injection.SELF_EXEMPT == frozenset(
-        {"scripts/scan_injection.py", "tests/test_scan_injection.py", "CONTRIBUTING.md"}
+    assert (
+        frozenset({"scripts/scan_injection.py", "tests/test_scan_injection.py", "CONTRIBUTING.md"})
+        == scan_injection.SELF_EXEMPT
     )
 
 
