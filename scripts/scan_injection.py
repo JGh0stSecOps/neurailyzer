@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -104,8 +105,9 @@ SKIP_DIRS: frozenset[str] = frozenset(
 )
 # our own detector strings would otherwise self-flag
 SELF_EXEMPT: frozenset[str] = frozenset(
-    {"scan_injection.py", "test_scan_injection.py", "CONTRIBUTING.md"}
+    {"scripts/scan_injection.py", "tests/test_scan_injection.py", "CONTRIBUTING.md"}
 )
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _INJ = [re.compile(p, re.IGNORECASE) for p in INJECTION_PATTERNS]
 _SLOP = [re.compile(p, re.IGNORECASE) for p in SLOP_PATTERNS]
@@ -131,16 +133,25 @@ def _iter_files(paths: list[str]) -> list[Path]:
             out.extend(f for f in path.rglob("*") if f.is_file() and not _skipped(f))
         elif path.is_file():
             out.append(path)
+        else:
+            raise FileNotFoundError(f"input path does not exist or is not a file/directory: {p}")
     return [f for f in out if f.suffix.lower() not in SKIP_SUFFIXES]
 
 
 def scan_file(path: Path) -> list[Finding]:
-    if path.name in SELF_EXEMPT:
+    try:
+        absolute_path = Path(os.path.abspath(path))
+        relative_path = absolute_path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        relative_path = None
+    if relative_path in SELF_EXEMPT:
+        return []
+    if path.suffix.lower() in SKIP_SUFFIXES:
         return []
     try:
         text = path.read_text(encoding="utf-8", errors="strict")
-    except (UnicodeDecodeError, OSError):
-        return []  # binary or unreadable — not our concern
+    except (UnicodeDecodeError, OSError) as exc:
+        return [Finding(str(path), 0, "read-error", f"cannot read expected UTF-8 text: {exc}")]
 
     findings: list[Finding] = []
     for i, line in enumerate(text.splitlines(), start=1):
@@ -166,7 +177,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     findings: list[Finding] = []
-    for f in _iter_files(args.paths):
+    try:
+        files = _iter_files(args.paths)
+    except OSError as exc:
+        print(f"guard: error — {exc}")
+        return 2
+
+    for f in files:
         findings.extend(scan_file(f))
 
     if not findings:
