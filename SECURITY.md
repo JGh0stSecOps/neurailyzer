@@ -9,8 +9,8 @@ Open a private security advisory on the repo (GitHub → Security → Advisories
 ## Design guarantees
 
 - **No destructive default.** `wipe`/`restore` are dry-run unless `--commit`. A commit-wipe always snapshots first. `--scope all --commit` requires a confirmation token.
-- **Keep-list is honored.** Configured paths/collections/memory keys are never wiped; skips are reported, never silent.
-- **Least-privilege credentials.** Remote wipers read per-provider, minimally-scoped tokens from the environment or OS keyring — never a broad admin token, never hardcoded, never logged.
+- **Keep-list is honored.** Configured filesystem paths and glob patterns are protected by the file wipers, and skips are reported. Preset memory paths are protected by scopes other than `memory` and `all`; those two scopes may wipe memory. Collection and memory-key keep rules are not currently supported.
+- **Environment-only credentials.** Remote wipers read per-provider tokens from environment variables at call time — never from an OS keyring, never hardcoded, and never logged. Supply minimally-scoped tokens; NeurAIlyzer does not enforce provider-side token permissions.
 - **Snapshots are sensitive.** They contain the state that was wiped. Local-only by default, retention-limited, and an encrypt-at-rest option is on the roadmap. Treat the snapshot store like a backup: it's a target.
 
 ## Contribution security (untrusted PRs)

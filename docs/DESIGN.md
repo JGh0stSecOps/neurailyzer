@@ -19,7 +19,7 @@ None of this is the model's *weights* (those are frozen). But all of it conditio
 **Wipe → restore, with a keep-list.**
 
 1. **Wipe** the accumulated state, at a chosen scope, locally and remotely.
-2. **Keep-list** protects what you explicitly mark (credentials, settings, pinned files) — those are never wiped. A harness's own durable memory is the `memory` scope (§4): kept by every other scope, wiped only when you name it.
+2. **Keep-list** protects configured filesystem paths and glob patterns. Preset memory paths are kept by scopes other than `memory` and `all`; those scopes can wipe memory (§4). Collection and memory-key keep rules are not supported by the current config parser or wipers.
 3. **Restore** to a **point in time** when needed — because every wipe takes a snapshot first.
 
 The mental model is the sci-fi neuralyzer, with one upgrade the name earns: **you set the target time.** It's not only "wipe it all," it's "be who you were at 04:00, before that bad tool loop poisoned your context."
@@ -118,7 +118,7 @@ Three surfaces over one core, so it serves a human, an agent, and an orchestrato
 
 ```
 neurailyzer/
-  config.py        # adapters config, credentials (via env/keyring), keep-list, scopes
+  config.py        # targets, keep paths, snapshot settings, scopes
   cli.py           # arg surface -> core
   mcp_server.py    # MCP tools -> core
   core.py          # orchestration: snapshot -> wipe -> verify -> report
@@ -142,14 +142,16 @@ Every `Wiper` implements **`plan()`** (returns what *would* change — the dry-r
 
 ## 8. Keep-list
 
-A configurable allow-list of paths / collections / memory keys that are **never** wiped — credentials, settings, the harness's own install, pinned notes, and NeurAIlyzer's own snapshot store. (A harness's durable memory is the `memory` scope, §4: kept by every other scope, wiped only when asked by name.) If a wipe target intersects the keep-list, the adapter skips it and **reports the skip** — it never silently honors *or* silently ignores a keep-list entry. This is how "keep what matters" works: you mark it, we leave it. No summarizing, no compression — just protection.
+A configurable allow-list of filesystem paths and glob patterns. Matching paths and their descendants are protected, and matching entries are skipped and **reported** by file wipers. Presets may add paths for credentials, settings, installs, and NeurAIlyzer's snapshot store. A harness's durable memory is protected by every scope except `memory` and `all`; see §4 for restore and MCP behavior.
+
+The current TOML interface reads `[keep].paths` as a list of literal paths or glob patterns. The `KeepList` type retains `collections` and `memory_keys` fields as dormant internal compatibility slots, but the parser does not populate them and current wipers do not apply them. They are not supported keep-list rules.
 
 ## 9. Safety rails
 
 - **Dry-run default.** `wipe`/`restore` print a plan; `--commit` is required to act.
 - **Snapshot-before-wipe.** Always. `--no-snapshot` exists but shouts.
-- **Keep-list.** Honored on every wipe (§8).
-- **Scoped credentials.** Remote adapters read least-privilege, per-provider tokens from the **environment** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`) — never a broad admin token, never logged, never stored in config. OS-keyring sourcing is a possible future addition; today it is env vars only.
+- **Keep-list.** Configured paths and glob patterns are applied by file wipers; memory protection follows the scope rules in §4 and §8.
+- **Environment-only credentials.** Remote adapters read per-provider tokens from the **environment** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `VENICE_API_KEY`) at call time — never logged or stored in config. Users should supply minimally-scoped tokens; NeurAIlyzer does not enforce provider-side permissions. OS-keyring sourcing is not implemented.
 - **Confirmation token** for `--scope all --commit` (type the target name).
 - **Human-only levers over MCP.** `all` is refused outright over MCP (not even a plan); `remote` and `memory` can be planned by an agent but committed only at the CLI.
 - **Time windows refuse the remote scope.** A provider API has no per-item clock; applying a window there would silently delete more than asked on the one scope that cannot be restored.
