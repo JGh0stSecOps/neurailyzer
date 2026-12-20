@@ -6,8 +6,10 @@ keep-list. The CLI and MCP server are thin surfaces over these functions.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
+from . import liveness, presets
 from .config import FILE_SCOPES, PENDING_SCOPES, REMOTE_SCOPE, Config
 from .snapshots import Snapshot, SnapshotStore
 from .timewindow import TimeWindow
@@ -64,6 +66,39 @@ class WipeReport:
     snapshot: Snapshot | None
     plans: tuple[WipePlan, ...]
     verified: dict[str, bool]
+    planned_items: int | None = None
+    planned_complete: bool = True
+
+    @property
+    def outcome(self) -> str:
+        if (
+            not self.planned_complete
+            or not all(p.complete for p in self.plans)
+            or (self.verified and not all(self.verified.values()))
+        ):
+            return "incomplete"
+        planned_items = (
+            self.planned_items
+            if self.planned_items is not None
+            else sum(p.item_count for p in self.plans)
+        )
+        if not self.plans or not planned_items:
+            return "no-op"
+        if not self.verified:
+            return "planned"
+        return "verified"
+
+
+def check_liveness(config: Config, roots: tuple[Path, ...]) -> list[liveness.Liveness]:
+    """Attribute WAL sidecars to their enabled preset or configured target."""
+    by_preset: dict[str, tuple[Path, ...]] = {}
+    for pid in config.presets:
+        preset = presets.REGISTRY.get(pid)
+        if preset is None:
+            continue
+        owned = presets.expand_existing((*preset.session, *preset.sandbox, *preset.memory))
+        by_preset[pid] = tuple(root for root in owned if root in roots)
+    return liveness.check_enabled(list(config.presets), roots, by_preset)
 
 
 def expand_scopes(scopes: list[str]) -> list[str]:
@@ -116,6 +151,18 @@ def scope_status(config: Config, scope: str, window: TimeWindow | None = None) -
     if not (available and roots):
         return ScopeStatus(scope, bool(roots), available, tuple(map(str, roots)), 0, 0, 0)
     plan = PathWiper(scope, roots, config.keep_for(scope), window=window).plan()
+    unreadable = tuple(n for n in plan.notes if n.startswith("UNREADABLE:"))
+
+    def unreadable_skip(note: str) -> bool:
+        if not note.startswith("keep-list skip: "):
+            return False
+        path = note.removeprefix("keep-list skip: ")
+        return any(f" {path}:" in error or error.endswith(f" {path}") for error in unreadable)
+
+    plan = replace(
+        plan,
+        notes=tuple(note for note in plan.notes if not unreadable_skip(note)),
+    )
     return ScopeStatus(
         scope=scope,
         configured=True,
@@ -152,6 +199,7 @@ def execute_wipe(
     wipers = build_wipers(config, scopes, window)
     if not wipers:
         return WipeReport(snapshot=None, plans=(), verified={})
+    preplans = tuple(w.plan() for w in wipers)
 
     snapshot: Snapshot | None = None
     if take_snapshot:
@@ -162,7 +210,11 @@ def execute_wipe(
         # Remote deletes can't be restored, so the restore point records a
         # MANIFEST of the ids that existed (DESIGN 7) -- the only honest
         # "before" a provider API allows.
-        manifests = {f"{w.provider.id}": w.plan() for w in wipers if isinstance(w, RemoteWiper)}
+        manifests = {
+            w.provider.id: plan
+            for w, plan in zip(wipers, preplans, strict=True)
+            if isinstance(w, RemoteWiper)
+        }
         snapshot = store.take(
             affected,
             label,
@@ -188,4 +240,10 @@ def execute_wipe(
     for w in wipers:
         key = f"{w.scope}:{w.provider.id}" if isinstance(w, RemoteWiper) else w.scope
         verified[key] = w.verify()
-    return WipeReport(snapshot=snapshot, plans=plans, verified=verified)
+    return WipeReport(
+        snapshot=snapshot,
+        plans=plans,
+        verified=verified,
+        planned_items=sum(plan.item_count for plan in preplans),
+        planned_complete=all(plan.complete for plan in preplans),
+    )

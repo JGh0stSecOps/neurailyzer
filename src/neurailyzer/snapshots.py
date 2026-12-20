@@ -597,10 +597,13 @@ class SnapshotStore:
 
     # -- retention ------------------------------------------------------------
 
-    def prune(self, retention: int) -> builtins.list[str]:
-        """Drop the oldest snapshots beyond *retention*; GC unreferenced blobs."""
+    def prune(self, retention: int, *, protect: set[str] | None = None) -> builtins.list[str]:
+        """Drop old snapshots, retaining any protected rollback point."""
         snaps = self.list()
-        doomed = snaps[:-retention] if retention and len(snaps) > retention else []
+        protected = protect or set()
+        keep = {s.id for s in snaps[-retention:]} if retention else {s.id for s in snaps}
+        keep.update(protected)
+        doomed = [s for s in snaps if s.id not in keep]
         if not doomed:
             return []
         for s in doomed:

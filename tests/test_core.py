@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
-from neurailyzer import core
+import pytest
+
+from neurailyzer import core, liveness, presets
 from neurailyzer.config import load
 from neurailyzer.snapshots import SnapshotStore
 
@@ -61,3 +64,46 @@ def test_scope_status_shapes(state: dict[str, Path]) -> None:
     assert ready.configured and ready.available and ready.file_count > 0
     pending = core.scope_status(cfg, "rag")
     assert not pending.available
+
+
+def test_scope_status_excludes_unreadable_keep_skip(
+    state: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load(state["config"])
+    assert core.scope_status(cfg, "sandbox").kept_count == 2
+    path = state["keep"] / "pinned.txt"
+    original = core.PathWiper.plan
+
+    def unreadable(self: core.PathWiper) -> core.WipePlan:
+        plan = original(self)
+        return replace(
+            plan, complete=False, notes=(*plan.notes, f"UNREADABLE: could not read {path}")
+        )
+
+    monkeypatch.setattr(core.PathWiper, "plan", unreadable)
+    status = core.scope_status(cfg, "sandbox")
+    assert status.complete is False
+    assert status.kept_count == 1
+
+
+def test_restore_liveness_attributes_wal_to_owning_preset(
+    state: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = replace(load(state["config"]), presets=("hermes", "codex"))
+    wal = state["sandbox"] / "state.db-wal"
+    wal.write_bytes(b"wal")
+    monkeypatch.setenv(liveness.ENV_DISABLE_PROCESS_SCAN, "1")
+
+    def scoped(templates: tuple[str, ...]) -> tuple[Path, ...]:
+        if templates == (
+            *presets.REGISTRY["hermes"].session,
+            *presets.REGISTRY["hermes"].sandbox,
+            *presets.REGISTRY["hermes"].memory,
+        ):
+            return (state["sandbox"],)
+        return (state["session"],)
+
+    monkeypatch.setattr(presets, "expand_existing", scoped)
+    live = core.check_liveness(cfg, (state["sandbox"], state["session"]))
+    assert [entry.preset_id for entry in live] == ["hermes"]
+    assert str(wal) in live[0].reasons[0]

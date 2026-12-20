@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,8 @@ import pytest
 
 pytest.importorskip("mcp", reason="mcp extra not installed")
 
+from neurailyzer import core  # noqa: E402
+from neurailyzer.config import KeepList  # noqa: E402
 from neurailyzer.mcp_server import build_server  # noqa: E402
 from neurailyzer.snapshots import Snapshot, SnapshotStore  # noqa: E402
 
@@ -55,9 +58,39 @@ def test_nl_wipe_commit_snapshots_then_wipes(state: dict[str, Path]) -> None:
     server = build_server(str(state["config"]))
     out = _call(server, "nl_wipe", {"scopes": ["sandbox"], "commit": True})
     assert out["ok"] is True
+    assert out["outcome"] == "verified"
     assert out["snapshot"] is not None
     assert not (state["sandbox"] / "notes.txt").exists()
     assert (state["keep"] / "pinned.txt").exists()
+
+
+def test_nl_wipe_empty_and_incomplete_are_not_verified(
+    state: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = build_server(str(state["config"]))
+    empty = _call(server, "nl_wipe", {"scopes": ["rag"], "commit": True})
+    assert empty["outcome"] == "no-op" and empty["ok"] is False
+    assert empty["snapshot"] is None and empty["verified"] == {}
+
+    original = core.PathWiper.commit
+
+    def incomplete(self: Any) -> Any:
+        return replace(original(self), complete=False)
+
+    monkeypatch.setattr(core.PathWiper, "commit", incomplete)
+    partial = _call(server, "nl_wipe", {"scopes": ["sandbox"], "commit": True})
+    assert partial["outcome"] == "incomplete" and partial["ok"] is False
+    assert partial["verified"] == {"sandbox": True}
+
+
+def test_nl_wipe_only_empty_directories_is_verified(state: dict[str, Path]) -> None:
+    empty = state["root"] / "empty-target"
+    (empty / "child").mkdir(parents=True)
+    cfg = state["config"]
+    cfg.write_text(cfg.read_text().replace(state["sandbox"].as_posix(), empty.as_posix()))
+    out = _call(build_server(str(cfg)), "nl_wipe", {"scopes": ["sandbox"], "commit": True})
+    assert out["ok"] is True and out["outcome"] == "verified"
+    assert not (empty / "child").exists()
 
 
 def test_nl_snapshot_then_nl_restore_round_trip(state: dict[str, Path]) -> None:
@@ -74,14 +107,34 @@ def test_nl_snapshot_then_nl_restore_round_trip(state: dict[str, Path]) -> None:
 def test_damaged_restore_is_an_mcp_refusal_without_target_changes(
     state: dict[str, Path], damaged_restore: tuple[SnapshotStore, Snapshot, str], commit: bool
 ) -> None:
-    _, snap, error = damaged_restore
+    store, snap, error = damaged_restore
+    before = {s.id for s in store.list()}
     out = _call(build_server(str(state["config"])), "nl_restore", {"to": snap.id, "commit": commit})
     assert out["ok"] is False
     assert any(error in e for e in out["errors"])
     assert not out["restored"] and not out["removed"]
+    assert {s.id for s in store.list()} == before
     assert (state["sandbox"] / "notes.txt").read_text() == "new notes"
     assert (state["sandbox"] / "deep" / "nested" / "artifact.bin").read_bytes() == b"new artifact"
     assert (state["sandbox"] / "new-dir" / "new.txt").read_text() == "new file"
+
+
+def test_mcp_restore_prunes_but_preserves_usable_rollback(state: dict[str, Path]) -> None:
+    cfg = state["config"]
+    cfg.write_text(cfg.read_text().replace("retention = 5", "retention = 2"))
+    server = build_server(str(cfg))
+    golden = _call(server, "nl_snapshot", {"label": "golden"})["id"]
+    _call(server, "nl_snapshot", {"label": "extra"})
+    (state["sandbox"] / "notes.txt").write_text("newer")
+    out = _call(server, "nl_restore", {"to": golden, "commit": True})
+    store = SnapshotStore(state["snapdir"])
+    snaps = store.list()
+    assert out["ok"] is True and len(snaps) == 2
+    rollback = next(s for s in snaps if s.label == "pre-restore")
+    assert rollback.id != golden
+    assert (state["sandbox"] / "notes.txt").read_text() == "scratch note"
+    assert store.restore(rollback, KeepList()).errors == []
+    assert (state["sandbox"] / "notes.txt").read_text() == "newer"
 
 
 def test_nl_wipe_refuses_to_commit_remote_over_mcp(state: dict[str, Path]) -> None:
