@@ -603,7 +603,7 @@ def _parse(data: Mapping[str, object], source: Path) -> Config:
             reason = _forbidden_target_reason(p)
             if reason is not None:
                 raise ConfigError(f"[targets.{scope}] refusing target {p}: {reason}")
-            if p == snapshot_dir or p in snapshot_dir.parents:
+            if _within(snapshot_dir, p):
                 raise ConfigError(
                     f"[targets.{scope}] {p} contains the snapshot store {snapshot_dir} -- "
                     "snapshots must live outside every wipe target"
@@ -620,7 +620,7 @@ def _parse(data: Mapping[str, object], source: Path) -> Config:
             reason = _forbidden_target_reason(rp)
             if reason is not None:
                 raise ConfigError(f"[presets] refusing target {rp}: {reason}")
-            if rp == snapshot_dir or rp in snapshot_dir.parents:
+            if _within(snapshot_dir, rp):
                 raise ConfigError(
                     f"[presets] {rp} contains the snapshot store {snapshot_dir} -- "
                     "move the snapshot store outside every wipe target"
