@@ -12,7 +12,7 @@ positives with the ``guard:ok`` label. Exit code 1 => findings => block + human.
 
 Usage:
     scan_injection.py <file-or-dir> [<file-or-dir> ...]
-    git diff --name-only origin/dev...HEAD | xargs scan_injection.py
+    scan_injection.py --worktree . --base <base-sha> --head <head-sha>
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -138,10 +140,12 @@ def _iter_files(paths: list[str]) -> list[Path]:
     return [f for f in out if f.suffix.lower() not in SKIP_SUFFIXES]
 
 
-def scan_file(path: Path) -> list[Finding]:
+def scan_file(path: Path, repo_root: Path | None = None) -> list[Finding]:
+    if repo_root is None:
+        repo_root = REPO_ROOT
     try:
         absolute_path = Path(os.path.abspath(path))
-        relative_path = absolute_path.relative_to(REPO_ROOT).as_posix()
+        relative_path = absolute_path.relative_to(repo_root).as_posix()
     except ValueError:
         relative_path = None
     if relative_path in SELF_EXEMPT:
@@ -171,20 +175,85 @@ def scan_file(path: Path) -> list[Finding]:
     return findings
 
 
+def _changed_files(worktree: Path, base: str, head: str) -> list[Path]:
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or not re.fullmatch(
+        r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head
+    ):
+        raise ValueError("base and head must be full commit hashes")
+    git = shutil.which("git")
+    if git is None:
+        raise FileNotFoundError("git is required to enumerate changed files")
+    current = (
+        subprocess.run(  # noqa: S603 -- fixed argv and validated commit hashes
+            [git, "-C", str(worktree), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        .stdout.strip()
+        .decode("ascii")
+    )
+    if current != head:
+        raise ValueError(f"PR checkout is at {current}, expected {head}")
+    result = subprocess.run(  # noqa: S603 -- paths never pass through a shell
+        [
+            git,
+            "-C",
+            str(worktree),
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMRT",
+            base,
+            head,
+            "--",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    names = result.stdout.split(b"\0")
+    if names[-1] != b"":
+        raise ValueError("git diff returned an unterminated path list")
+    files: list[Path] = []
+    for name in names[:-1]:
+        if not name:
+            raise ValueError("git diff returned an empty path")
+        relative = Path(os.fsdecode(name))
+        path = worktree / relative
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or path.is_symlink()
+            or not path.is_file()
+        ):
+            raise ValueError(f"changed path is not a regular file: {relative}")
+        files.append(path)
+    return files
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("paths", nargs="+", help="files or dirs to scan")
+    ap.add_argument("paths", nargs="*", help="files or dirs to scan")
+    ap.add_argument("--worktree", type=Path, help="PR checkout for changed-file scanning")
+    ap.add_argument("--base", help="full base commit hash")
+    ap.add_argument("--head", help="full PR head commit hash")
     args = ap.parse_args(argv)
 
     findings: list[Finding] = []
     try:
-        files = _iter_files(args.paths)
-    except OSError as exc:
+        if args.worktree is not None and args.base and args.head and not args.paths:
+            root = args.worktree.resolve(strict=True)
+            files = _changed_files(root, args.base, args.head)
+        elif args.paths and args.worktree is None and args.base is None and args.head is None:
+            root = REPO_ROOT
+            files = _iter_files(args.paths)
+        else:
+            raise ValueError("provide paths or --worktree, --base and --head")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"guard: error — {exc}")
         return 2
 
     for f in files:
-        findings.extend(scan_file(f))
+        findings.extend(scan_file(f, root))
 
     if not findings:
         print("guard: clean — no injection/slop/hidden-unicode findings")

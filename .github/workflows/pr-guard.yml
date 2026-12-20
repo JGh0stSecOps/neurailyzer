@@ -6,7 +6,8 @@ name: pr-guard
 # CONTRIBUTING.md#the-guard and docs/DESIGN.md#threat-model.
 
 on:
-  pull_request:
+  # The workflow definition and scanner must come from the base branch.
+  pull_request_target:
     branches: [dev, main]
 
 permissions:
@@ -21,27 +22,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
           fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ github.event.number }}/head
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+          # This checkout is read only input; no step executes code from pr/.
+          allow-unsafe-pr-checkout: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: scan changed files
-        run: |
-          BASE='${{ github.event.pull_request.base.sha }}'
-          HEAD='${{ github.event.pull_request.head.sha }}'
-          git diff --name-only "$BASE" "$HEAD" > changed.txt || true
-          echo "changed files:"; cat changed.txt
-          if [ -s changed.txt ]; then
-            # only pass files that still exist (deletions drop out)
-            xargs -a changed.txt -I{} sh -c 'test -f "{}" && echo "{}"' > exist.txt || true
-            if [ -s exist.txt ]; then
-              xargs -a exist.txt python scripts/scan_injection.py
-            fi
-          fi
+        working-directory: pr
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python ../trusted/scripts/scan_injection.py --worktree . --base "$BASE_SHA" --head "$HEAD_SHA"
 
-  # Optional deeper pass: send the diff to an LLM (any LLM endpoint you configure)
-  # for a semantic injection + quality verdict. Disabled until the secret points
-  # at a reviewer endpoint — then flip `if:` to true.
+  # Semantic review is disabled. This is a stub, not a review gate.
   llm-review:
     name: llm review (optional)
     runs-on: ubuntu-latest
