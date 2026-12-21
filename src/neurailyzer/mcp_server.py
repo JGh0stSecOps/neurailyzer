@@ -15,7 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from . import __version__, core, liveness
+from . import __version__, core
 from .config import (
     FILE_SCOPES,
     MEMORY_SCOPE,
@@ -191,8 +191,10 @@ def build_server(config_path: str | None = None) -> Any:
         scopes = core.expand_scopes(scopes)
         if not commit:
             plans = core.plan_wipe(cfg, scopes, window)
+            outcome = core.WipeReport(None, tuple(plans), {}).outcome
             return {
                 "ok": True,
+                "outcome": outcome,
                 "dry_run": True,
                 "window": window.describe() if window else None,
                 "plans": [_plan_dict(p) for p in plans],
@@ -200,25 +202,8 @@ def build_server(config_path: str | None = None) -> Any:
         # An agent calling this mid-session is the case the liveness guard
         # exists for: the harness holding the store open is the very one
         # making the call.
-        from . import presets as presets_mod
-
         scope_roots = tuple(r for s in scopes for r in cfg.roots_for(s))
-        by_preset = {
-            pid: tuple(
-                r
-                for r in presets_mod.expand_existing(
-                    (
-                        *presets_mod.REGISTRY[pid].session,
-                        *presets_mod.REGISTRY[pid].sandbox,
-                        *presets_mod.REGISTRY[pid].memory,
-                    )
-                )
-                if r in scope_roots
-            )
-            for pid in cfg.presets
-            if pid in presets_mod.REGISTRY
-        }
-        live = liveness.check_enabled(list(cfg.presets), scope_roots, by_preset)
+        live = core.check_liveness(cfg, scope_roots)
         if live and not force:
             return {
                 "ok": False,
@@ -231,7 +216,8 @@ def build_server(config_path: str | None = None) -> Any:
             }
         report = core.execute_wipe(cfg, scopes, take_snapshot=True, label="mcp-wipe", window=window)
         return {
-            "ok": all(report.verified.values()),
+            "ok": report.outcome == "verified",
+            "outcome": report.outcome,
             "dry_run": False,
             "window": window.describe() if window else None,
             "snapshot": report.snapshot.id if report.snapshot else None,
@@ -278,7 +264,7 @@ def build_server(config_path: str | None = None) -> Any:
             # hazard applies -- and an agent restoring mid-session IS the
             # live case. Guard on the snapshot's own roots.
             snap_roots = tuple(Path(p) for rs in snap.targets.values() for p in rs)
-            live = liveness.check_enabled(list(cfg.presets), snap_roots)
+            live = core.check_liveness(cfg, snap_roots)
             if live and not force:
                 return {
                     "ok": False,
@@ -290,12 +276,18 @@ def build_server(config_path: str | None = None) -> Any:
                         for entry in live
                     ],
                 }
-            store.take(
-                {s: tuple(Path(p) for p in roots) for s, roots in snap.targets.items()},
-                label="pre-restore",
-                memory_keep=cfg.memory_keep.as_record(),
-            )
-            plan = store.restore(snap, keep)
+            preflight = store.plan_restore(snap, keep)
+            if preflight.errors:
+                plan = preflight
+            else:
+                pre = store.take(
+                    {s: tuple(Path(p) for p in roots) for s, roots in snap.targets.items()},
+                    label="pre-restore",
+                    memory_keep=cfg.memory_keep.as_record(),
+                )
+                plan = store.restore(snap, keep)
+                if not plan.errors:
+                    store.prune(cfg.retention, protect={pre.id})
         else:
             plan = store.plan_restore(snap, keep)
         return {

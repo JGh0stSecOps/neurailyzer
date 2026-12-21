@@ -413,19 +413,8 @@ def _liveness_ok(
     extra_roots: tuple[Path, ...] = (),
 ) -> bool:
     """Refuse (best-effort) to touch a live harness's session store."""
-    from . import liveness
-    from . import presets as presets_mod
-
     roots = tuple(r for s in scopes for r in cfg.roots_for(s)) + extra_roots
-    # blame a WAL sidecar on the harness that owns it, not on every preset
-    by_preset: dict[str, tuple[Path, ...]] = {}
-    for pid in cfg.presets:
-        preset = presets_mod.REGISTRY.get(pid)
-        if preset is None:
-            continue
-        owned = presets_mod.expand_existing((*preset.session, *preset.sandbox, *preset.memory))
-        by_preset[pid] = tuple(r for r in owned if r in roots) or (owned if not roots else ())
-    live = liveness.check_enabled(list(cfg.presets), roots, by_preset)
+    live = core.check_liveness(cfg, roots)
     if not live:
         return True
     for entry in live:
@@ -528,13 +517,6 @@ def restore(
         snap_roots = tuple(Path(p) for rs in snap.targets.values() for p in rs)
         if not _liveness_ok(cfg, [], force=force, extra_roots=snap_roots):
             raise typer.Exit(code=3)
-        # a restore is destructive too -- snapshot current state first
-        pre = store.take(
-            {s: tuple(Path(p) for p in roots) for s, roots in snap.targets.items()},
-            label="pre-restore",
-            memory_keep=cfg.memory_keep.as_record(),
-        )
-        console.print(f"[dim]snapshot {pre.id} taken before restoring[/dim]")
     # A restore may touch memory ONLY if the snapshot was taken with the memory
     # scope in play (`wipe memory`, `wipe all`, a manual `snapshot`). A
     # `wipe session` restore point also holds memory bytes (the snapshot covers
@@ -548,7 +530,19 @@ def restore(
         if MEMORY_SCOPE in snap.scopes
         else cfg.keep.merged(KeepList.from_record(snap.memory_keep))
     )
-    plan = store.restore(snap, keep) if commit else store.plan_restore(snap, keep)
+    preflight = store.plan_restore(snap, keep)
+    if preflight.errors or not commit:
+        plan = preflight
+    else:
+        pre = store.take(
+            {s: tuple(Path(p) for p in roots) for s, roots in snap.targets.items()},
+            label="pre-restore",
+            memory_keep=cfg.memory_keep.as_record(),
+        )
+        console.print(f"[dim]snapshot {pre.id} taken before restoring[/dim]")
+        plan = store.restore(snap, keep)
+        if not plan.errors:
+            store.prune(cfg.retention, protect={pre.id})
     _print_restore(plan)
     if plan.errors:
         raise typer.Exit(code=1)
