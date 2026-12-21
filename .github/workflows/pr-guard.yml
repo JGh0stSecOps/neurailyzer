@@ -17,7 +17,17 @@ jobs:
   injection-slop-scan:
     name: injection / slop / hidden-unicode scan
     runs-on: ubuntu-latest
-    # a maintainer can bypass a false positive by adding the 'guard:ok' label
+    # Maintainer override for a false positive: add the 'guard:ok' label.
+    # - Who: anyone with triage or write access to the repository can apply a
+    #   label (GitHub docs, "Managing labels"); no other role is needed or
+    #   checked here, so the override is exactly as trusted as triage access.
+    # - Effect: the label skips this job. A skipped job reports as skipped, which
+    #   GitHub treats as success, so it satisfies the required status check
+    #   "injection / slop / hidden-unicode scan" and the PR can merge.
+    # - Timing: adding the label does NOT start a run. This workflow listens on
+    #   the default pull_request_target types (opened, synchronize, reopened),
+    #   not "labeled". The label is read from the event payload, so it takes
+    #   effect on the next push or reopen; it does not clear an existing failure.
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'guard:ok') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
