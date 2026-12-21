@@ -229,7 +229,14 @@ def detect(
         if _state["config"]
         else Path(os.environ.get(ENV_CONFIG, str(DEFAULT_CONFIG_PATH))).expanduser()
     )
-    _merge_presets_into_config(cfg_path, ids)
+    try:
+        _merge_presets_into_config(cfg_path, ids)
+    except (ValueError, tomllib.TOMLDecodeError) as exc:
+        err_console.print(
+            f"[red]refusing[/red] to edit {escape(str(cfg_path))}: {escape(str(exc))}",
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=1) from exc
     console.print(f"[green]enabled[/green] {', '.join(ids)} in {cfg_path}")
     console.print("[dim]close a harness before wiping its live session store.[/dim]")
 
@@ -259,11 +266,7 @@ def _merge_presets_into_config(cfg_path: Path, ids: list[str]) -> None:
             and _is_toml_table_header(line)
         ]
         presets_header = next(
-            (
-                (offset, line)
-                for offset, line in headers
-                if _is_presets_table_header(line)
-            ),
+            ((offset, line) for offset, line in headers if _is_presets_table_header(line)),
             None,
         )
         if presets_header is None:
@@ -364,12 +367,13 @@ def _parse_toml_table_header(line: str) -> dict[str, object] | None:
 
 
 def _toml_lines_outside_multiline_strings(text: str) -> list[tuple[int, str]]:
-    """Return source lines that begin outside TOML multiline strings."""
+    """Return source lines that begin outside multiline strings and open arrays/tables."""
     lines: list[tuple[int, str]] = []
     multiline: str | None = None
+    depth = 0
     offset = 0
     for line in text.splitlines(keepends=True):
-        if multiline is None:
+        if multiline is None and depth == 0:
             lines.append((offset, line))
         index = 0
         quote: str | None = None
@@ -398,6 +402,10 @@ def _toml_lines_outside_multiline_strings(text: str) -> list[tuple[int, str]]:
                     index += 3
                     continue
                 quote = char
+            elif char in "[{":
+                depth += 1
+            elif char in "]}" and depth > 0:
+                depth -= 1
             index += 1
         offset += len(line)
     return lines
@@ -419,14 +427,16 @@ def _write_validated_config(
         expected["presets"] = expected_presets
         if updated != expected:
             raise ValueError("updated config changed settings outside [presets].enabled")
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    mode = cfg_path.stat().st_mode if cfg_path.exists() else None
-    with NamedTemporaryFile("w", encoding="utf-8", dir=cfg_path.parent, delete=False) as temp:
+    # Write through a symlinked config: replace the real file, not the link.
+    target = cfg_path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = target.stat().st_mode if target.exists() else None
+    with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as temp:
         temp.write(text)
         temp_path = Path(temp.name)
     if mode is not None:
         temp_path.chmod(mode)
-    temp_path.replace(cfg_path)
+    temp_path.replace(target)
 
 
 @app.command()
