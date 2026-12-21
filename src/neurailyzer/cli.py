@@ -236,7 +236,7 @@ def detect(
             f"[red]refusing[/red] to edit {escape(str(cfg_path))}: {escape(str(exc))}",
             soft_wrap=True,
         )
-        raise typer.Exit(code=1) from exc
+        raise typer.Exit(code=2) from exc
     console.print(f"[green]enabled[/green] {', '.join(ids)} in {cfg_path}")
     console.print("[dim]close a harness before wiping its live session store.[/dim]")
 
