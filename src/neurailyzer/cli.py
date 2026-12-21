@@ -10,8 +10,11 @@ itself reversible). ``--scope all --commit`` additionally demands
 from __future__ import annotations
 
 import os
+import re
+import tomllib
 from enum import StrEnum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import typer
 from rich.console import Console
@@ -226,35 +229,214 @@ def detect(
         if _state["config"]
         else Path(os.environ.get(ENV_CONFIG, str(DEFAULT_CONFIG_PATH))).expanduser()
     )
-    _merge_presets_into_config(cfg_path, ids)
+    try:
+        _merge_presets_into_config(cfg_path, ids)
+    except (ValueError, tomllib.TOMLDecodeError) as exc:
+        err_console.print(
+            f"[red]refusing[/red] to edit {escape(str(cfg_path))}: {escape(str(exc))}",
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=2) from exc
     console.print(f"[green]enabled[/green] {', '.join(ids)} in {cfg_path}")
     console.print("[dim]close a harness before wiping its live session store.[/dim]")
 
 
 def _merge_presets_into_config(cfg_path: Path, ids: list[str]) -> None:
     """Create or minimally edit the TOML file so [presets] enabled covers *ids*."""
-    import re
-
+    original: dict[str, object] = {}
     if not cfg_path.exists():
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        body = "[presets]\nenabled = [" + ", ".join(f'"{i}"' for i in ids) + "]\n"
-        cfg_path.write_text(body, encoding="utf-8")
-        return
-    text = cfg_path.read_text(encoding="utf-8")
-    existing: list[str] = []
-    m = re.search(r"(?ms)^\[presets\]\s*?$.*?^enabled\s*=\s*\[(?P<items>[^\]]*)\]", text)
-    if m:
-        existing = re.findall(r'"([^"]+)"', m.group("items"))
-        merged = existing + [i for i in ids if i not in existing]
-        new_line = "enabled = [" + ", ".join(f'"{i}"' for i in merged) + "]"
-        start, end = m.span()
-        block = text[start:end]
-        block = re.sub(r"enabled\s*=\s*\[[^\]]*\]", new_line, block)
-        text = text[:start] + block + text[end:]
+        text = "[presets]\nenabled = [" + ", ".join(f'"{i}"' for i in ids) + "]\n"
     else:
-        text = text.rstrip("\n") + "\n\n[presets]\nenabled = ["
-        text += ", ".join(f'"{i}"' for i in ids) + "]\n"
-    cfg_path.write_text(text, encoding="utf-8")
+        text = cfg_path.read_text(encoding="utf-8")
+        original = tomllib.loads(text)
+        presets = original.get("presets", {})
+        if not isinstance(presets, dict):
+            raise ValueError("[presets] must be a TOML table")
+        existing = presets.get("enabled", [])
+        if not isinstance(existing, list) or not all(isinstance(item, str) for item in existing):
+            raise ValueError("[presets].enabled must be an array of strings")
+        merged = existing + [item for item in ids if item not in existing]
+        rendered = ", ".join(f'"{item}"' for item in merged)
+
+        structural_lines = list(_toml_lines_outside_multiline_strings(text))
+        headers = [
+            (offset, line)
+            for offset, line in structural_lines
+            if re.match(r"^[ \t]*(?:\[\[.*\]\]|\[.*\])[ \t]*(?:#.*)?\r?\n?$", line)
+            and _is_toml_table_header(line)
+        ]
+        presets_header = next(
+            ((offset, line) for offset, line in headers if _is_presets_table_header(line)),
+            None,
+        )
+        if presets_header is None:
+            text = text.rstrip("\n") + "\n\n[presets]\nenabled = [" + rendered + "]\n"
+        else:
+            presets_start = presets_header[0]
+            next_header = next(
+                (offset for offset, _ in headers if offset > presets_start),
+                len(text),
+            )
+            table = text[presets_start:next_header]
+            enabled_line = next(
+                (
+                    (offset, match)
+                    for offset, line in structural_lines
+                    if presets_start <= offset < next_header
+                    if (
+                        match := re.match(
+                            r"^[ \t]*(?:enabled|'enabled'|\"enabled\")[ \t]*=[ \t]*\[",
+                            line,
+                        )
+                    )
+                ),
+                None,
+            )
+            if enabled_line is None:
+                table = table.rstrip("\n") + "\nenabled = [" + rendered + "]\n"
+            else:
+                line_offset, enabled = enabled_line
+                value_start = line_offset - presets_start + enabled.end() - 1
+                value_end = _toml_array_end(table, value_start)
+                table = table[:value_start] + "[" + rendered + "]" + table[value_end + 1 :]
+            text = text[:presets_start] + table + text[next_header:]
+
+    _write_validated_config(cfg_path, text, original, merged if cfg_path.exists() else None)
+
+
+def _toml_array_end(text: str, start: int) -> int:
+    """Return a TOML array's closing bracket, ignoring quoted strings and comments."""
+    depth = 0
+    quote: str | None = None
+    multiline = False
+    escaped = False
+    comment = False
+    index = start
+    while index < len(text):
+        char = text[index]
+        if comment:
+            if char == "\n":
+                comment = False
+            index += 1
+            continue
+        if quote is not None:
+            if multiline and text.startswith(quote * 3, index) and not escaped:
+                quote = None
+                multiline = False
+                index += 3
+                continue
+            if not multiline and char == quote and not escaped:
+                quote = None
+            escaped = quote == '"' and char == "\\" and not escaped
+            index += 1
+            continue
+        if char == "#":
+            comment = True
+        elif char in ('"', "'"):
+            quote = char
+            multiline = text.startswith(char * 3, index)
+            if multiline:
+                index += 2
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    raise ValueError("[presets].enabled has no closing array bracket")
+
+
+def _is_presets_table_header(line: str) -> bool:
+    """Check a real TOML table header's parsed path, including quoted key forms."""
+    parsed = _parse_toml_table_header(line)
+    return parsed is not None and set(parsed) == {"presets"} and parsed["presets"] == {}
+
+
+def _is_toml_table_header(line: str) -> bool:
+    """Reject array literals and other bracket-shaped lines that are not table headers."""
+    return _parse_toml_table_header(line) is not None
+
+
+def _parse_toml_table_header(line: str) -> dict[str, object] | None:
+    try:
+        parsed = tomllib.loads(line)
+    except tomllib.TOMLDecodeError:
+        return None
+    return parsed
+
+
+def _toml_lines_outside_multiline_strings(text: str) -> list[tuple[int, str]]:
+    """Return source lines that begin outside multiline strings and open arrays/tables."""
+    lines: list[tuple[int, str]] = []
+    multiline: str | None = None
+    depth = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if multiline is None and depth == 0:
+            lines.append((offset, line))
+        index = 0
+        quote: str | None = None
+        escaped = False
+        while index < len(line):
+            char = line[index]
+            if multiline is not None:
+                if line.startswith(multiline * 3, index) and not escaped:
+                    multiline = None
+                    index += 3
+                    continue
+                escaped = multiline == '"' and char == "\\" and not escaped
+                index += 1
+                continue
+            if quote is not None:
+                if char == quote and not escaped:
+                    quote = None
+                escaped = quote == '"' and char == "\\" and not escaped
+                index += 1
+                continue
+            if char == "#":
+                break
+            if char in ('"', "'"):
+                if line.startswith(char * 3, index):
+                    multiline = char
+                    index += 3
+                    continue
+                quote = char
+            elif char in "[{":
+                depth += 1
+            elif char in "]}" and depth > 0:
+                depth -= 1
+            index += 1
+        offset += len(line)
+    return lines
+
+
+def _write_validated_config(
+    cfg_path: Path,
+    text: str,
+    original: dict[str, object],
+    enabled: list[str] | None,
+) -> None:
+    """Validate and atomically replace the config after confirming only enabled changed."""
+    updated = tomllib.loads(text)
+    if enabled is not None:
+        expected = dict(original)
+        presets = expected.get("presets")
+        expected_presets = dict(presets) if isinstance(presets, dict) else {}
+        expected_presets["enabled"] = enabled
+        expected["presets"] = expected_presets
+        if updated != expected:
+            raise ValueError("updated config changed settings outside [presets].enabled")
+    # Write through a symlinked config: replace the real file, not the link.
+    target = cfg_path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = target.stat().st_mode if target.exists() else None
+    with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as temp:
+        temp.write(text)
+        temp_path = Path(temp.name)
+    if mode is not None:
+        temp_path.chmod(mode)
+    temp_path.replace(target)
 
 
 @app.command()
